@@ -105,13 +105,15 @@ CREATE TABLE IF NOT EXISTS outbox (
     platform        TEXT NOT NULL,
     chat_id         TEXT NOT NULL,
     body            TEXT NOT NULL,
-    status          TEXT NOT NULL DEFAULT 'pending',
+    status          TEXT NOT NULL DEFAULT 'pending',  -- pending|sent|failed|canceled
     created_at      INTEGER NOT NULL,
     created_by      TEXT NOT NULL DEFAULT '',
     sent_at         INTEGER,
-    error           TEXT NOT NULL DEFAULT ''
+    error           TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT NOT NULL DEFAULT ''           -- PR-1: dedupe double-confirm; UNIQUE when non-empty
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_idem ON outbox(idempotency_key) WHERE idempotency_key <> '';
 
 -- AI reply-draft candidates (separate from outbox; outbox = human-committed only)
 CREATE TABLE IF NOT EXISTS suggestions (
@@ -163,6 +165,19 @@ CREATE TABLE IF NOT EXISTS commitments (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_commitments_matter ON commitments(matter_id);
+
+-- 事件溯源(PR-1): matter_events is the SOURCE OF TRUTH for a 事; the `matters`
+-- row (+ commitments) is a re-derivable projection. 日志不可变,状态可重算 —
+-- see src/jl/matter_events.py (append/replay/rebuild) + migrations.py.
+CREATE TABLE IF NOT EXISTS matter_events (
+    id         INTEGER PRIMARY KEY,
+    matter_id  INTEGER NOT NULL REFERENCES matters(id) ON DELETE CASCADE,
+    ts         INTEGER NOT NULL,
+    kind       TEXT NOT NULL,   -- created|status_changed|diagnosis_set|person_linked|conversation_linked|commitment_added|commitment_resolved
+    actor      TEXT NOT NULL DEFAULT '',
+    detail     TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_matter_events ON matter_events(matter_id, ts);
 
 -- 分层运维日志 (for 运维工程师 + 运维Agent): level (DEBUG<INFO<WARN<ERROR) × component.
 -- Distinct from `events` (HITL audit trail) — this is operational/diagnostic logging.
