@@ -49,6 +49,8 @@ def route(args):
         return ("dump_yaml", {})
     if a in ("--tokens",):
         return ("tokens", {})
+    if a in ("doctor", "医生"):
+        return ("doctor", {"fix": "--fix" in args})
     if a in ("救补", "--missing"):
         return ("quebu", {})
     if a == "reset":
@@ -792,6 +794,18 @@ def _print_missing(conn, persons, header=True):
     return bool(missing)
 
 
+def cmd_doctor(conn, params):
+    """`jl doctor [--fix]` — report pending schema migrations; --fix runs them
+    and rebuilds matter projections from the event log (状态可重算 self-heal)."""
+    from . import migrations
+    rep = migrations.doctor(conn, fix=params.get("fix", False))
+    print(f"schema_version={rep['schema_version']} target={rep['target']}")
+    print("pending:", ", ".join(rep["pending"]) if rep["pending"] else "(none — up to date)")
+    if params.get("fix"):
+        print("applied:", ", ".join(rep.get("applied") or []) or "(none)")
+        print("rebuilt matter projections:", rep.get("rebuilt_matters", 0))
+
+
 _DISPATCH = {
     "sweep": cmd_sweep,
     "quebu": cmd_quebu,
@@ -843,6 +857,8 @@ def main(argv=None):
         cmd_account(conn, params)
     elif command == "person":
         cmd_person(conn, params)
+    elif command == "doctor":
+        cmd_doctor(conn, params)
     else:
         _DISPATCH[command](conn, ctx)
     conn.close()

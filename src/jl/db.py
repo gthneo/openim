@@ -14,6 +14,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from . import matter_events  # event-sourcing for 事 (append + replay + rebuild)
+
 DEFAULT_DB = os.path.expanduser("~/.config/jl/jl.db")
 _SCHEMA = (Path(__file__).parent / "schema.sql").read_text(encoding="utf-8")
 
@@ -56,6 +58,10 @@ def init_db(conn: sqlite3.Connection) -> None:
     _ensure_columns(conn)
     seed_default_safe_phrases(conn)
     conn.commit()
+    # Versioned shape migrations (matter event-sourcing, outbox idempotency …).
+    # Idempotent: a fresh DB already has the canonical shape and is just stamped.
+    from . import migrations
+    migrations.run_migrations(conn)
 
 
 # ----- persons --------------------------------------------------------------
@@ -824,6 +830,8 @@ def create_matter(conn, *, title, kind="", status="open", surface_on="",
         (title, kind, status, json.dumps(diagnosis or {}, ensure_ascii=False),
          surface_on, now, now))
     mid = cur.lastrowid
+    matter_events.append_matter_event(
+        conn, mid, "created", detail={"status": status, "diagnosis": diagnosis or {}})
     for pid in (person_ids or []):
         link_matter_person(conn, mid, pid)
     for cid in (conversation_ids or []):
@@ -835,12 +843,16 @@ def create_matter(conn, *, title, kind="", status="open", surface_on="",
 def link_matter_person(conn, matter_id, person_id):
     conn.execute("INSERT OR IGNORE INTO matter_persons (matter_id, person_id) VALUES (?, ?)",
                  (matter_id, person_id))
+    matter_events.append_matter_event(conn, matter_id, "person_linked",
+                                      detail={"person_id": person_id})
     conn.commit()
 
 
 def link_matter_conversation(conn, matter_id, conversation_id):
     conn.execute("INSERT OR IGNORE INTO matter_conversations (matter_id, conversation_id) "
                  "VALUES (?, ?)", (matter_id, conversation_id))
+    matter_events.append_matter_event(conn, matter_id, "conversation_linked",
+                                      detail={"conversation_id": conversation_id})
     conn.commit()
 
 
@@ -877,12 +889,16 @@ def get_matters(conn, *, person_id=None, conversation_id=None, status=None):
 def set_matter_status(conn, matter_id, status):
     conn.execute("UPDATE matters SET status=?, updated_at=? WHERE id=?",
                  (status, _now(), matter_id))
+    matter_events.append_matter_event(conn, matter_id, "status_changed",
+                                      detail={"status": status})
     conn.commit()
 
 
 def set_matter_diagnosis(conn, matter_id, diagnosis):
     conn.execute("UPDATE matters SET diagnosis=?, updated_at=? WHERE id=?",
                  (json.dumps(diagnosis or {}, ensure_ascii=False), _now(), matter_id))
+    matter_events.append_matter_event(conn, matter_id, "diagnosis_set",
+                                      detail={"diagnosis": diagnosis or {}})
     conn.commit()
 
 
@@ -890,6 +906,8 @@ def add_commitment(conn, matter_id, text, due="", status="open"):
     cur = conn.execute(
         "INSERT INTO commitments (matter_id, text, due, status, created_at) VALUES (?, ?, ?, ?, ?)",
         (matter_id, text, due, status, _now()))
+    matter_events.append_matter_event(conn, matter_id, "commitment_added",
+                                      detail={"commitment_id": cur.lastrowid, "text": text, "due": due})
     conn.commit()
     return cur.lastrowid
 
@@ -901,6 +919,10 @@ def get_commitments(conn, matter_id):
 
 def set_commitment_status(conn, commitment_id, status):
     conn.execute("UPDATE commitments SET status=? WHERE id=?", (status, commitment_id))
+    row = conn.execute("SELECT matter_id FROM commitments WHERE id=?", (commitment_id,)).fetchone()
+    if row:
+        matter_events.append_matter_event(conn, row[0], "commitment_resolved",
+                                          detail={"commitment_id": commitment_id, "status": status})
     conn.commit()
 
 
