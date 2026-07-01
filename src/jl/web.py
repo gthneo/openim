@@ -1176,7 +1176,16 @@ function applyTheme(t){if(t==='dark'||t==='light')document.documentElement.datas
 function setTheme(t){localStorage.setItem('amr_theme',t);applyTheme(t);}
 function autoCfg(){return {on:localStorage.getItem('amr_autosend')!=='0',
   secs:Math.max(1,parseInt(localStorage.getItem('amr_autosend_secs')||'5',10)||5)};}
-function cancelSend(){if(window.SENDTIMER){clearInterval(window.SENDTIMER);window.SENDTIMER=null;}
+// ---- 统一在途倒数引擎(PR-2): 一套定时器 + 一条发送路径, composer 与 autocomms 共用 ----
+window.INFLIGHT=window.INFLIGHT||{};   // key('composer'|cid) -> intervalId
+function clearInflight(key){if(window.INFLIGHT[key]){clearInterval(window.INFLIGHT[key]);delete window.INFLIGHT[key];}}
+async function sendOutbox(cid,body){const row=await P('/outbox',{conversation_id:cid,body});return await P('/outbox/confirm',{id:row.id});}
+// 唯一倒数否决组件: autoOn 时倒数 secs 后 fire(); 每 tick 调 render(left); autoOn=false 调 render(null)(纯确认,无计时)。
+function armCountdown(key,secs,autoOn,render,fire){clearInflight(key);
+  if(!autoOn){render(null);return;}
+  let left=Math.max(1,secs);render(left);
+  window.INFLIGHT[key]=setInterval(()=>{left--;if(left<=0){clearInflight(key);fire();}else{render(left);}},1000);}
+function cancelSend(){clearInflight('composer');
   const c=document.getElementById('countbar');c.className='hide';c.innerHTML='';}
 function cancelEdit(){cancelSend();document.getElementById('reply').focus();}
 function armSend(){if(!window.CURCONV){alert('先选会话');return;}
@@ -1188,19 +1197,15 @@ function armSend(){if(!window.CURCONV){alert('先选会话');return;}
     ' <button class=go data-ui=confirm-send onclick="doSend()">'+goLabel+'</button>'+
     ' <button id=cancelbtn data-ui=edit-draft onclick="cancelEdit()">改改</button>';
     const cb=document.getElementById('cancelbtn');if(cb)cb.focus();};
-  if(cfg.on){let left=cfg.secs;
-    const tick=()=>bar('<span class=cd>⏳ '+left+'s</span><span class=txt>后自动发给 '+esc(who)+'：'+esc(body)+'</span>','立即发');
-    tick();
-    window.SENDTIMER=setInterval(()=>{left--;if(left<=0){doSend();}else{tick();}},1000);
-  }else{
-    bar('<span class=txt>确认发给 '+esc(who)+'：'+esc(body)+'</span>','确认发');
-  }}
-async function doSend(){if(window.SENDTIMER){clearInterval(window.SENDTIMER);window.SENDTIMER=null;}
+  armCountdown('composer',cfg.secs,cfg.on,
+    (left)=>{if(left==null){bar('<span class=txt>确认发给 '+esc(who)+'：'+esc(body)+'</span>','确认发');}
+      else{bar('<span class=cd>⏳ '+left+'s</span><span class=txt>后自动发给 '+esc(who)+'：'+esc(body)+'</span>','立即发');}},
+    ()=>doSend());}
+async function doSend(){clearInflight('composer');
   const ta=document.getElementById('reply'),body=ta.value.trim(),c=document.getElementById('countbar');
   if(!body){cancelSend();return;}
   c.querySelectorAll('button').forEach(b=>{b.disabled=true;});
-  const row=await P('/outbox',{conversation_id:window.CURCONV,body});
-  const r=await P('/outbox/confirm',{id:row.id});
+  const r=await sendOutbox(window.CURCONV,body);
   if(r.ok){ta.value='';cancelSend();toast('已发送 ✅');loadOutbox();
     const ms=document.getElementById('msgs');ms.insertAdjacentHTML('beforeend','<div class="m out"><div class=bub>'+esc(body)+'</div><span class=t>刚刚</span></div>');ms.scrollTop=ms.scrollHeight;}
   else{c.className='err';c.innerHTML='<span class=txt>发送失败：'+esc(r.error||'未知')+'</span>'+
@@ -1335,8 +1340,7 @@ function goHome(){document.getElementById('title').textContent='选择会话';wi
 function toggleMatters(){document.body.classList.toggle('m-matters');}
 async function confirmLink(cid,pid){await P('/link',{conversation_id:cid,person_id:pid});
  goHome()}
-window.AUTOTIMERS=window.AUTOTIMERS||{};
-window.AUTODRAFTS=window.AUTODRAFTS||{};   // cid -> draft text (never inlined into onclick → no escaping fragility)
+window.AUTODRAFTS=window.AUTODRAFTS||{};   // cid -> draft text (never inlined into onclick → no escaping fragility); 倒数计时统一走 window.INFLIGHT(见 armCountdown)
 function _acRow(cid,inner){return '<div class=row id="acrow_'+cid+'">'+inner+'</div>';}
 async function loadAutocomms(){let cs;try{cs=await E('/auto-replies');}catch(e){cs=[];}
  const ic={shadow:'👁',arm:'⏳',human:'🙋'};
@@ -1369,23 +1373,19 @@ async function humanAssist(cid){
 function armAuto(cid){
  if((document.getElementById('ks_on')||{}).checked){toast('🛑 全局刹车中，不能自动发');return;}
  const draft=window.AUTODRAFTS[cid];if(draft==null){toast('草稿已失效，请刷新');return;}
- if(window.AUTOTIMERS[cid]){clearInterval(window.AUTOTIMERS[cid]);delete window.AUTOTIMERS[cid];}
- const row=document.getElementById('acrow_'+cid);if(!row)return;
- const cfg=autoCfg();let left=Math.max(1,cfg.secs);
- const tick=()=>{row.innerHTML='⏳ <b>'+left+'s</b> 后自动发给 [会话 '+cid+']：「'+esc(draft)+'」 '+
+ const cfg=autoCfg();
+ armCountdown(cid,cfg.secs,true,(left)=>{const row=document.getElementById('acrow_'+cid);if(!row)return;
+   row.innerHTML='⏳ <b>'+left+'s</b> 后自动发给 [会话 '+cid+']：「'+esc(draft)+'」 '+
    '<button class=go data-ui=auto-send-now onclick="doAutoSend('+cid+')">立即发</button> '+
-   '<button data-ui=veto onclick="vetoAuto('+cid+')">✕ 否决</button>';};
- tick();
- window.AUTOTIMERS[cid]=setInterval(()=>{left--;if(left<=0){doAutoSend(cid);}else{tick();}},1000);
+   '<button data-ui=veto onclick="vetoAuto('+cid+')">✕ 否决</button>';},
+  ()=>doAutoSend(cid));
 }
-function vetoAuto(cid){if(window.AUTOTIMERS[cid]){clearInterval(window.AUTOTIMERS[cid]);delete window.AUTOTIMERS[cid];}
- toast('已否决，未发送');loadAutocomms();}
+function vetoAuto(cid){clearInflight(cid);toast('已否决，未发送');loadAutocomms();}
 async function doAutoSend(cid){
- if(window.AUTOTIMERS[cid]){clearInterval(window.AUTOTIMERS[cid]);delete window.AUTOTIMERS[cid];}
+ clearInflight(cid);
  if((document.getElementById('ks_on')||{}).checked){toast('🛑 全局刹车中，已拦下自动发');loadAutocomms();return;}
  const draft=window.AUTODRAFTS[cid];if(draft==null){toast('草稿已失效，未发送');loadAutocomms();return;}
- try{const row=await P('/outbox',{conversation_id:cid,body:draft});
-  const r=await P('/outbox/confirm',{id:row.id});
+ try{const r=await sendOutbox(cid,draft);
   if(r.ok){toast('已自动发送 ✅');}else{toast('发送失败：'+(r.error||'未知'));}
  }catch(e){toast('发送失败：'+e);}
  loadAutocomms();loadOutbox();}
